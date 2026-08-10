@@ -1,12 +1,15 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Distinct-value sampling for Glue Data Catalog tables via Athena.
+"""Column profiling for Glue Data Catalog tables via Athena.
 
 Glue-catalog sources have no live JDBC connection — their data is queried
-through Athena (AwsDataCatalog). This module provides the same enum-value
-sampling the JDBC dialects do (:class:`dialects.InformationSchemaDialect.
-fetch_distinct_values`), but issued as Athena SQL:
+through Athena (AwsDataCatalog). This module provides the same profiling the
+JDBC dialects do, issued as Athena SQL. A column takes one of two paths by
+type, or neither:
+
+String columns — :meth:`AthenaSampler.sample_all`, mirroring
+:meth:`dialects.InformationSchemaDialect.fetch_distinct_values`:
 
   1. ``SELECT COUNT(*), COUNT(DISTINCT col)`` over non-null/non-empty values —
      gates on bounded distinct count AND average per-value repetition
@@ -14,8 +17,12 @@ fetch_distinct_values`), but issued as Athena SQL:
      columns are excluded even in small tables.
   2. ``SELECT DISTINCT col ... LIMIT max_distinct`` for columns that pass.
 
+Numeric and date/time columns — :meth:`AthenaSampler.stat_all`, mirroring
+:meth:`dialects.InformationSchemaDialect.fetch_value_stats`: one aggregate
+query per column for MIN/MAX, plus AVG and an approximate median for numerics.
+
 Best-effort throughout: any Athena error (missing workgroup, LF denial,
-timeout) leaves the column unsampled and never aborts discovery.
+timeout) leaves the column unprofiled and never aborts discovery.
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 
-from .dialects import MAX_ENUM_DISTINCT, MIN_REPETITION_FACTOR, values_look_categorical
+from .dialects import MAX_ENUM_DISTINCT, MIN_REPETITION_FACTOR, derived_stat_literal, values_look_categorical
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,14 @@ ATHENA_SAMPLING_CONCURRENCY = _int_env("ATHENA_SAMPLING_CONCURRENCY", 16)
 # JdbcConnector._SAMPLEABLE_TYPE_PREFIXES.
 _SAMPLEABLE_TYPE_PREFIXES = ("char", "varchar", "text", "string")
 
+# Types worth a RANGE instead of an enumeration. Glue/Trino spellings of
+# JdbcConnector._NUMERIC_TYPE_PREFIXES / _TEMPORAL_TYPE_PREFIXES: Glue reports
+# "bigint"/"double"/"decimal(10,2)"/"timestamp", and Trino adds "real".
+_NUMERIC_TYPE_PREFIXES = ("tinyint", "smallint", "int", "bigint", "float", "double", "real", "decimal", "numeric")
+_TEMPORAL_TYPE_PREFIXES = ("date", "timestamp")
+# "interval day to second" starts with "int" but is a duration, not a number.
+_STATS_TYPE_EXCLUSIONS = ("interval",)
+
 # Athena query settling — discovery runs in a 15-min Lambda; keep the per-query
 # wait short so a slow/blocked column can't dominate the scan.
 _POLL_INTERVAL_S = 1.0
@@ -84,7 +99,7 @@ def _quote_ident(ident: str) -> str:
 
 
 class AthenaSampler:
-    """Samples distinct categorical values from Glue tables via Athena.
+    """Profiles Glue table columns via Athena: enum values, and value ranges.
 
     One instance per discovery; reuses a boto3 Athena client. ``workgroup`` and
     ``output_location`` come from env (set by the sources stack); when neither is
@@ -224,6 +239,87 @@ class AthenaSampler:
         # Value-shape backstop: drop low-cardinality free-text (long/multi-word).
         return values if values_look_categorical(values) else []
 
+    def stat_all(
+        self,
+        database: str,
+        tables: list[tuple[str, list[tuple[str, str]]]],
+        *,
+        max_workers: int | None = None,
+    ) -> dict[str, dict[str, dict[str, str]]]:
+        """Compute value statistics for many tables' numeric/date columns.
+
+        The numeric and temporal counterpart to :meth:`sample_all`, with the
+        same shape: ``tables`` is ``[(table_name, [(col_name, data_type), …])]``
+        and the fan-out is per ``(table, column)`` so Athena's query-poll waits
+        overlap. Returns ``{table: {column: {"kind": …, "minimum": …, …}}}`` —
+        the field names of ``coa_common.domain_models.ColumnStatistics``, which
+        the connector maps onto the model.
+
+        One query per column, not one per table: Athena bills by bytes scanned,
+        and a single column's aggregate scans only that column's stripes in a
+        columnar format, so per-column costs no more than a batched query while
+        keeping one unaggregatable column from voiding the whole table.
+        """
+        if not self.enabled:
+            return {}
+        tasks = [
+            (tname, col, kind) for tname, columns in tables for col, dtype in columns if (kind := _stat_kind(dtype))
+        ]
+        if not tasks:
+            return {}
+
+        out: dict[str, dict[str, dict[str, str]]] = {}
+        workers = max_workers or ATHENA_SAMPLING_CONCURRENCY
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self._stats_one_guarded, database, tname, col, kind) for tname, col, kind in tasks]
+            for future in as_completed(futures):
+                tname, col, stats = future.result()
+                if stats:
+                    out.setdefault(tname, {})[col] = stats
+        return out
+
+    def _stats_one_guarded(self, database: str, table: str, col: str, kind: str) -> tuple[str, str, dict[str, str]]:
+        """Never-raising wrapper around :meth:`_stats_one` for the thread pool."""
+        try:
+            return table, col, self._stats_one(database, table, col, kind)
+        except Exception:
+            logger.warning(
+                "athena_stats_column_failed",
+                extra={"database": database, "table": table, "column": col},
+                exc_info=True,
+            )
+            return table, col, {}
+
+    def _stats_one(self, database: str, table: str, col: str, kind: str) -> dict[str, str]:
+        """Aggregate one column: min/max, plus average and median for numerics.
+
+        The median is ``approx_percentile`` rather than an exact one: Trino has
+        no ``PERCENTILE_CONT``, and on the table sizes Athena is pointed at an
+        exact median would mean a full sort for a number nobody needs to more
+        than a few significant digits anyway.
+        """
+        q_table = f"{_quote_ident(database)}.{_quote_ident(table)}"
+        q_col = _quote_ident(col)
+        where = f"WHERE {q_col} IS NOT NULL"
+        keys = ["minimum", "maximum"]
+        exprs = [f"MIN({q_col})", f"MAX({q_col})"]
+        if kind == "numeric":
+            keys += ["average", "median"]
+            exprs += [f"AVG({q_col})", f"approx_percentile({q_col}, 0.5)"]
+        rows = self._run(f"SELECT {', '.join(exprs)} FROM {q_table} {where}")
+        if not rows or not rows[0] or rows[0][0] is None:
+            return {}
+        # Athena returns every cell as a string already, so the JDBC path's
+        # type rendering has nothing to do here — but the derived statistics
+        # still get rounded to the same width, so both connectors put the same
+        # shape of number in front of the same consumer.
+        stats = {"kind": kind}
+        for key, value in zip(keys, rows[0], strict=False):
+            if value is None:
+                continue
+            stats[key] = derived_stat_literal(value) if key in ("average", "median") else str(value)
+        return stats
+
     def _run(self, sql: str) -> list[list]:
         """Execute an Athena query and return rows (excluding the header)."""
         athena = self._athena()
@@ -260,6 +356,23 @@ class AthenaSampler:
 def _is_sampleable(data_type: str) -> bool:
     dt = (data_type or "").lower()
     return any(dt.startswith(p) for p in _SAMPLEABLE_TYPE_PREFIXES)
+
+
+def _stat_kind(data_type: str) -> str:
+    """Classify a column for value statistics: "numeric", "temporal", or "".
+
+    The empty string means "do not profile" — a string, boolean, binary or
+    complex column, for which a range is meaningless (strings are covered by
+    the enum sampler instead).
+    """
+    dt = (data_type or "").lower()
+    if any(dt.startswith(p) for p in _STATS_TYPE_EXCLUSIONS):
+        return ""
+    if any(dt.startswith(p) for p in _NUMERIC_TYPE_PREFIXES):
+        return "numeric"
+    if any(dt.startswith(p) for p in _TEMPORAL_TYPE_PREFIXES):
+        return "temporal"
+    return ""
 
 
 def _to_int(v) -> int:

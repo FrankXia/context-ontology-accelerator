@@ -113,3 +113,91 @@ class TestAthenaSamplerGuard:
         with patch.object(s, "_run", side_effect=RuntimeError("athena denied")):
             out = s.sample_columns("db", "t", [("c", "varchar")])
         assert out == {}
+
+
+class TestAthenaValueStats:
+    """AthenaSampler.stat_all — the numeric/temporal half of Glue profiling.
+
+    Mirrors the JDBC dialect's fetch_value_stats, with approx_percentile
+    standing in for an aggregate median Trino does not have.
+    """
+
+    @staticmethod
+    def _run_returning(row):
+        def run(sql: str):
+            return [row]
+
+        return run
+
+    def test_numeric_column_gets_all_four_statistics(self):
+        s = _sampler()
+        with patch.object(s, "_run", side_effect=self._run_returning(["0.99", "4317.00", "84.21355319", "42.5"])):
+            out = s.stat_all("db", [("orders", [("amount", "decimal(10,2)")])])
+        assert out == {
+            "orders": {
+                "amount": {
+                    "kind": "numeric",
+                    "minimum": "0.99",
+                    "maximum": "4317.00",
+                    # derived statistics are rounded to the same width the JDBC
+                    # path uses, so both connectors feed the consumer one shape
+                    "average": "84.2136",
+                    "median": "42.5",
+                }
+            }
+        }
+
+    def test_temporal_column_gets_min_max_only(self):
+        s = _sampler()
+        with patch.object(s, "_run", side_effect=self._run_returning(["2019-01-05 08:30:00", "2026-08-01 12:00:00"])):
+            out = s.stat_all("db", [("orders", [("ordered_at", "timestamp")])])
+        assert out["orders"]["ordered_at"]["kind"] == "temporal"
+        assert out["orders"]["ordered_at"]["maximum"] == "2026-08-01 12:00:00"
+        assert "average" not in out["orders"]["ordered_at"]
+
+    def test_string_and_boolean_columns_are_not_profiled(self):
+        s = _sampler()
+        with patch.object(s, "_run", side_effect=AssertionError("must not query")) as run:
+            out = s.stat_all("db", [("orders", [("state", "varchar"), ("ok", "boolean")])])
+        assert out == {}
+        run.assert_not_called()
+
+    def test_interval_is_excluded_despite_int_prefix(self):
+        s = _sampler()
+        with patch.object(s, "_run", side_effect=AssertionError("must not query")):
+            assert s.stat_all("db", [("t", [("elapsed", "interval day to second")])]) == {}
+
+    def test_all_null_column_is_omitted(self):
+        s = _sampler()
+        with patch.object(s, "_run", side_effect=self._run_returning([None, None, None, None])):
+            assert s.stat_all("db", [("t", [("n", "bigint")])]) == {}
+
+    def test_median_uses_approx_percentile(self):
+        s = _sampler()
+        seen: list[str] = []
+
+        def run(sql: str):
+            seen.append(sql)
+            return [["1", "9", "5", "5"]]
+
+        with patch.object(s, "_run", side_effect=run):
+            s.stat_all("db", [("t", [("n", "bigint")])])
+        assert 'approx_percentile("n", 0.5)' in seen[0]
+        assert "IS NOT NULL" in seen[0]
+
+    def test_column_failure_does_not_lose_the_others(self):
+        s = _sampler()
+
+        def run(sql: str):
+            if '"bad"' in sql:
+                raise RuntimeError("LF denied")
+            return [["1", "9", "5", "5"]]
+
+        with patch.object(s, "_run", side_effect=run):
+            out = s.stat_all("db", [("t", [("bad", "bigint"), ("good", "bigint")])])
+        assert "bad" not in out["t"]
+        assert out["t"]["good"]["minimum"] == "1"
+
+    def test_disabled_sampler_reports_nothing(self):
+        s = AthenaSampler(region="us-east-1", workgroup="", output_location="")
+        assert s.stat_all("db", [("t", [("n", "bigint")])]) == {}

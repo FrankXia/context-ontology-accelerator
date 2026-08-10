@@ -19,6 +19,7 @@ from typing import Any
 from coa_common.domain_models import (
     BusinessMetadata,
     Column,
+    ColumnStatistics,
     ForeignKey,
     PrimaryKey,
     Table,
@@ -84,6 +85,25 @@ def build_forms_input(table: Table) -> list[dict[str, str]]:
 # ── Deserialization (flat form payload → Table) ──────────────────────────
 
 
+def _column_statistics(raw: Any) -> ColumnStatistics | None:
+    """Rebuild ColumnStatistics from a serialized column, tolerating its absence.
+
+    Returns None for anything that is not a populated dict — a column written
+    before this field existed, a column with no numeric or date/time values, or
+    a malformed payload. Unknown keys are ignored rather than raising, so a
+    newer writer's extra statistic cannot break an older reader.
+    """
+    if not isinstance(raw, dict) or not raw.get("kind"):
+        return None
+    return ColumnStatistics(
+        kind=raw.get("kind", ""),
+        minimum=raw.get("minimum", ""),
+        maximum=raw.get("maximum", ""),
+        average=raw.get("average", ""),
+        median=raw.get("median", ""),
+    )
+
+
 def deserialize_form(payload: dict[str, Any], *, data_source_id: str = "") -> Table:
     """Parse a flat CoaTableMetadata form payload back into a Table object."""
     bm_fields = set(BusinessMetadata.__dataclass_fields__)
@@ -107,6 +127,12 @@ def deserialize_form(payload: dict[str, Any], *, data_source_id: str = "") -> Ta
                 **{k: v for k, v in c.get("business_metadata", {}).items() if k in bm_fields}
             ),
             distinct_values=c.get("distinct_values", []),
+            # Serialization is automatic (``to_dict`` recurses into the nested
+            # dataclass); rehydration has to be explicit because Column is
+            # rebuilt field by field here. Without this the statistics survive
+            # the write to DataZone and are silently dropped on the read back —
+            # i.e. they would never reach induction.
+            statistics=_column_statistics(c.get("statistics")),
         )
         for c in columns_raw
         if isinstance(c, dict) and "name" in c

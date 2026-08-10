@@ -7,6 +7,24 @@ import httpx
 from pydantic import BaseModel
 
 
+class CatalogColumnStatistics(BaseModel):
+    """Sampled value statistics for one numeric or date/time column.
+
+    Mirrors ``coa_common.domain_models.ColumnStatistics``. ``kind`` is
+    ``"numeric"`` (min/max/average/median) or ``"temporal"`` (min/max are the
+    earliest and latest values). All fields are strings so an arbitrary-
+    precision decimal or a timestamp survives the trip without being coerced
+    through float; induction types the RDF literal from the value's own
+    lexical form.
+    """
+
+    kind: str = ""
+    minimum: str = ""
+    maximum: str = ""
+    average: str = ""
+    median: str = ""
+
+
 class CatalogColumn(BaseModel):
     """A column entry from the data catalog, with type, constraints, and sample values."""
 
@@ -23,6 +41,10 @@ class CatalogColumn(BaseModel):
     # Sampled distinct values for low-cardinality categorical columns; emitted
     # into the induced ontology so serve's NL→SQL context can hint enum literals.
     distinctValues: list[str] = []
+    # Sampled range/centre statistics for numeric and date/time columns; emitted
+    # into the induced ontology as coa:minValue / maxValue / avgValue /
+    # medianValue, or coa:earliestValue / latestValue for date/time columns.
+    statistics: CatalogColumnStatistics | None = None
 
 
 class CatalogConstraint(BaseModel):

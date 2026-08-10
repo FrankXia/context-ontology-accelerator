@@ -19,6 +19,7 @@ from coa_common.datazone_forms import (
 from coa_common.domain_models import (
     BusinessMetadata,
     Column,
+    ColumnStatistics,
     ForeignKey,
     PrimaryKey,
     Table,
@@ -66,6 +67,35 @@ def _rich_table() -> Table:
                 data_type="int",
                 business_metadata=BusinessMetadata(description="customer ref"),
                 distinct_values=["1", "2"],
+            ),
+        ],
+    )
+
+
+def _table_with_statistics() -> Table:
+    """A table carrying both statistic shapes, plus a column carrying neither.
+
+    Separate from ``_rich_table`` so the column count stays what the
+    serialization tests above assert.
+    """
+    return Table(
+        name="orders",
+        database="sales",
+        columns=[
+            Column(name="id", data_type="int"),
+            Column(
+                name="amount",
+                data_type="numeric",
+                statistics=ColumnStatistics(
+                    kind="numeric", minimum="0.99", maximum="4317.00", average="84.2136", median="42.5"
+                ),
+            ),
+            Column(
+                name="ordered_at",
+                data_type="timestamp",
+                statistics=ColumnStatistics(
+                    kind="temporal", minimum="2019-01-05T08:30:00", maximum="2026-08-01T12:00:00"
+                ),
             ),
         ],
     )
@@ -132,6 +162,29 @@ class TestDeserializeForm:
         cust = next(c for c in restored.columns if c.name == "cust_id")
         assert cust.business_metadata.description == "customer ref"
         assert cust.distinct_values == ["1", "2"]
+
+    def test_column_statistics_survive_the_roundtrip(self):
+        # DataZone is the persistence layer BETWEEN discovery and induction:
+        # statistics that serialize but do not rehydrate would be written and
+        # then silently lost, never reaching the ontology.
+        restored = deserialize_form(serialize_form(_table_with_statistics()))
+        amount = next(c for c in restored.columns if c.name == "amount")
+        assert amount.statistics == ColumnStatistics(
+            kind="numeric", minimum="0.99", maximum="4317.00", average="84.2136", median="42.5"
+        )
+        ordered_at = next(c for c in restored.columns if c.name == "ordered_at")
+        assert ordered_at.statistics.kind == "temporal"
+        assert ordered_at.statistics.maximum == "2026-08-01T12:00:00"
+
+    def test_column_without_statistics_restores_as_none(self):
+        # Includes columns written before this field existed: absent key, not
+        # an empty ColumnStatistics that would render as a blank range.
+        restored = deserialize_form(serialize_form(_table_with_statistics()))
+        assert next(c for c in restored.columns if c.name == "id").statistics is None
+        payload = json.loads(serialize_form(_table_with_statistics())["columns"])
+        legacy = [{k: v for k, v in c.items() if k != "statistics"} for c in payload]
+        table = deserialize_form({"columns": json.dumps(legacy)})
+        assert all(c.statistics is None for c in table.columns)
 
     def test_data_source_id_override_takes_precedence(self):
         payload = serialize_form(_rich_table())

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import sys
+from datetime import date, datetime
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -464,3 +466,102 @@ class TestEnumValueShapeFilter:
         conn = _Conn(responder)
         out = PostgresDialect().fetch_distinct_values(conn, "s", "t", ["note"], max_distinct=25)
         assert out == {}
+
+
+@pytest.mark.unit
+class TestFetchValueStats:
+    """InformationSchemaDialect.fetch_value_stats — numeric/temporal profiling.
+
+    One query per column computing every statistic for it in a single pass.
+    Numerics get MIN/MAX/AVG plus a median where the engine has an aggregate
+    percentile; date/time columns get MIN/MAX only.
+    """
+
+    @staticmethod
+    def _responder(row):
+        def responder(sql, params):
+            return [row] if "min(" in sql else []
+
+        return responder
+
+    def test_numeric_column_returns_all_four_statistics(self):
+        conn = _Conn(self._responder((Decimal("0.99"), Decimal("4317.00"), Decimal("84.2135531"), Decimal("42.5"))))
+        out = PostgresDialect().fetch_value_stats(conn, "coa_demo", "orders", ["amount"], [])
+        assert out == {
+            "amount": {
+                "kind": "numeric",
+                "minimum": "0.99",
+                "maximum": "4317.00",
+                # observed values keep their exact lexical form; the average is
+                # rounded to six significant digits
+                "average": "84.2136",
+                "median": "42.5",
+            }
+        }
+
+    def test_temporal_column_returns_earliest_and_latest_only(self):
+        row = (datetime(2019, 1, 5, 8, 30), datetime(2026, 8, 1, 12, 0))
+        conn = _Conn(self._responder(row))
+        out = PostgresDialect().fetch_value_stats(conn, "s", "orders", [], ["ordered_at"])
+        # isoformat, not str(): "2019-01-05 08:30:00" is not a valid
+        # xsd:dateTime lexical form, and these become RDF literals downstream.
+        assert out == {
+            "ordered_at": {
+                "kind": "temporal",
+                "minimum": "2019-01-05T08:30:00",
+                "maximum": "2026-08-01T12:00:00",
+            }
+        }
+
+    def test_date_column_renders_as_iso_date(self):
+        conn = _Conn(self._responder((date(2020, 3, 1), date(2026, 7, 31))))
+        out = PostgresDialect().fetch_value_stats(conn, "s", "t", [], ["day"])
+        assert out["day"]["minimum"] == "2020-03-01"
+        assert out["day"]["maximum"] == "2026-07-31"
+
+    def test_all_null_column_is_omitted(self):
+        # MIN over an empty/all-NULL column is NULL — that is "no data", not a
+        # range, so the column must not appear at all.
+        conn = _Conn(self._responder((None, None, None, None)))
+        out = PostgresDialect().fetch_value_stats(conn, "s", "t", ["c"], [])
+        assert out == {}
+
+    def test_column_error_is_swallowed_and_others_survive(self):
+        def responder(sql, params):
+            if "bad" in sql:
+                raise RuntimeError("permission denied")
+            return [(1, 9, 5, 5)]
+
+        conn = _Conn(responder)
+        out = PostgresDialect().fetch_value_stats(conn, "s", "t", ["bad", "good"], [])
+        assert "bad" not in out
+        assert out["good"]["minimum"] == "1"
+
+    def test_median_omitted_where_engine_has_no_percentile_aggregate(self):
+        # MySQL has no PERCENTILE_CONT: the column still gets min/max/average,
+        # and only the median is missing.
+        conn = _Conn(self._responder((1, 9, 5)))
+        out = MySqlDialect().fetch_value_stats(conn, "s", "t", ["n"], [])
+        assert out == {"n": {"kind": "numeric", "minimum": "1", "maximum": "9", "average": "5"}}
+        sql = conn.cursor_obj.calls[0][0].lower()
+        assert "percentile_cont" not in sql
+        # ...and the backtick quoting still applies (MySQL identifier_quote)
+        assert "`n`" in sql
+
+    def test_sqlserver_omits_median_because_percentile_is_window_only(self):
+        conn = _Conn(self._responder((1, 9, 5)))
+        out = SqlServerDialect().fetch_value_stats(conn, "s", "t", ["n"], [])
+        assert "median" not in out["n"]
+        assert "percentile_cont" not in conn.cursor_obj.calls[0][0].lower()
+
+    def test_postgres_emits_ordered_set_median_and_excludes_nulls(self):
+        conn = _Conn(self._responder((1, 9, 5, 5)))
+        PostgresDialect().fetch_value_stats(conn, "s", "t", ["n"], [])
+        sql = conn.cursor_obj.calls[0][0].lower()
+        assert "percentile_cont(0.5) within group (order by" in sql
+        assert "is not null" in sql
+
+    def test_base_dialect_reports_nothing(self):
+        # Oracle is not information_schema-based and inherits the no-op, exactly
+        # as it does for fetch_distinct_values.
+        assert OracleDialect().fetch_value_stats(_Conn(lambda s, p: []), "s", "t", ["n"], ["d"]) == {}

@@ -91,3 +91,25 @@ def test_distinct_values_propagate_to_columns():
     # Columns without sampling get an empty list, never a missing key.
     other = next(c for c in out[0]["columns"] if c["name"] == "claim_amount_identifier")
     assert other["distinctValues"] == []
+
+
+def test_value_statistics_propagate_to_columns():
+    """Sampled numeric/temporal statistics flow through to the column dict so
+    the inducer can emit coa:minValue and friends on the datatype property."""
+    catalog = _catalog()
+    for col in catalog["databases"][0]["tables"][0]["columns"]:
+        if col["name"] == "paid_at":
+            col["statistics"] = {
+                "kind": "temporal",
+                "minimum": "2019-01-05T08:30:00",
+                "maximum": "2026-08-01T12:00:00",
+                "average": "",
+                "median": "",
+            }
+    out = _catalog_to_tables(catalog)
+    paid_at = next(c for c in out[0]["columns"] if c["name"] == "paid_at")
+    assert paid_at["statistics"]["kind"] == "temporal"
+    assert paid_at["statistics"]["maximum"] == "2026-08-01T12:00:00"
+    # A column with nothing sampled carries None, not a blank range.
+    other = next(c for c in out[0]["columns"] if c["name"] == "claim_amount_identifier")
+    assert other["statistics"] is None

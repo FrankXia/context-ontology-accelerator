@@ -16,6 +16,7 @@ _mock_pg8000 = MagicMock()
 sys.modules.setdefault("pg8000", _mock_pg8000)
 
 from coa_common.constants import PREVIEW_DATABASE_ENGINES  # noqa: E402
+from coa_common.domain_models import Column, ColumnStatistics  # noqa: E402
 from coa_sources.database.connectors import get_connector  # noqa: E402
 from coa_sources.database.connectors.jdbc import JdbcConnector  # noqa: E402
 
@@ -645,3 +646,114 @@ class TestDiscoverMetadata:
         second = connector.discover_metadata(base_config).tables[0].technical_metadata_hash
         assert first == second
         assert len(first) == 16
+
+
+@pytest.mark.unit
+class TestSafeValueStats:
+    """JdbcConnector._safe_value_stats — which columns get profiled, and how.
+
+    The dialect is stubbed: what is under test is the type/PK gating and the
+    mapping onto the domain model, not the SQL.
+    """
+
+    class _StubDialect:
+        """Records the column lists it was handed; answers with fixed stats."""
+
+        def __init__(self, stats=None, raises=False):
+            self.stats = stats or {}
+            self.raises = raises
+            self.numeric: list[str] = []
+            self.temporal: list[str] = []
+            self.called = False
+
+        def fetch_value_stats(self, conn, schema, table, numeric_columns, temporal_columns):
+            self.called = True
+            self.numeric, self.temporal = numeric_columns, temporal_columns
+            if self.raises:
+                raise RuntimeError("permission denied")
+            return self.stats
+
+    @staticmethod
+    def _cols(*pairs):
+        return [Column(name=n, data_type=t) for n, t in pairs]
+
+    def _run(self, cols, *, stats=None, pk=(), raises=False):
+        dialect = self._StubDialect(stats, raises)
+        JdbcConnector._safe_value_stats(dialect, object(), "s", "t", cols, pk)
+        return dialect
+
+    def test_numeric_and_temporal_types_are_routed_separately(self):
+        cols = self._cols(
+            ("amount", "numeric(10,2)"),
+            ("qty", "integer"),
+            ("big", "bigint"),
+            ("ordered_at", "timestamp without time zone"),
+            ("day", "date"),
+            ("name", "varchar(50)"),
+            ("ok", "boolean"),
+        )
+        dialect = self._run(cols)
+        assert dialect.numeric == ["amount", "qty", "big"]
+        assert dialect.temporal == ["ordered_at", "day"]
+
+    def test_interval_is_excluded_despite_int_prefix(self):
+        # PostgreSQL's `interval` starts with "int" but is a duration — its
+        # MIN/MAX is not the numeric range the predicate would claim.
+        dialect = self._run(self._cols(("elapsed", "interval")))
+        assert not dialect.called
+
+    def test_single_column_numeric_pk_is_skipped_as_a_surrogate_id(self):
+        cols = self._cols(("id", "bigint"), ("amount", "numeric"))
+        dialect = self._run(cols, pk=["id"])
+        assert dialect.numeric == ["amount"]
+
+    def test_composite_key_members_are_kept(self):
+        # A column is only a surrogate id when it is the WHOLE key.
+        cols = self._cols(("region_id", "int"), ("year", "int"))
+        dialect = self._run(cols, pk=["region_id", "year"])
+        assert dialect.numeric == ["region_id", "year"]
+
+    def test_temporal_primary_key_is_kept(self):
+        # A date key's range is exactly the fact a caller wants (coverage
+        # window), unlike a sequence-generated integer id.
+        cols = self._cols(("day", "date"))
+        dialect = self._run(cols, pk=["day"])
+        assert dialect.temporal == ["day"]
+
+    def test_no_eligible_columns_skips_the_query_entirely(self):
+        dialect = self._run(self._cols(("name", "text"), ("note", "varchar")))
+        assert not dialect.called
+
+    def test_statistics_are_mapped_onto_the_column(self):
+        cols = self._cols(("amount", "numeric"))
+        self._run(
+            cols,
+            stats={
+                "amount": {
+                    "kind": "numeric",
+                    "minimum": "0.99",
+                    "maximum": "4317.00",
+                    "average": "84.2136",
+                    "median": "42.5",
+                }
+            },
+        )
+        assert cols[0].statistics == ColumnStatistics(
+            kind="numeric", minimum="0.99", maximum="4317.00", average="84.2136", median="42.5"
+        )
+
+    def test_unknown_keys_from_a_dialect_do_not_lose_the_rest(self):
+        cols = self._cols(("amount", "numeric"))
+        self._run(cols, stats={"amount": {"kind": "numeric", "minimum": "1", "mode": "7"}})
+        assert cols[0].statistics.minimum == "1"
+        assert cols[0].statistics.median == ""
+
+    def test_unprofiled_column_keeps_none(self):
+        cols = self._cols(("amount", "numeric"), ("qty", "int"))
+        self._run(cols, stats={"amount": {"kind": "numeric", "minimum": "1"}})
+        assert cols[1].statistics is None
+
+    def test_dialect_failure_never_aborts_discovery(self):
+        cols = self._cols(("amount", "numeric"))
+        self._run(cols, raises=True)  # must not raise
+        assert cols[0].statistics is None

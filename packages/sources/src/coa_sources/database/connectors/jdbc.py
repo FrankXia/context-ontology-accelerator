@@ -36,6 +36,7 @@ from botocore.exceptions import ClientError
 from coa_common.domain_models import (
     BusinessMetadata,
     Column,
+    ColumnStatistics,
     DiscoveredMetadata,
     EnrichmentSource,
     ForeignKey,
@@ -365,6 +366,19 @@ class JdbcConnector:
             # Best-effort: never aborts discovery. Feeds serve NL→SQL enum hints.
             JdbcConnector._safe_distinct_values(dialect, conn, schema_name, table_name, cols)
 
+            # The numeric / date-time half of the same idea: what values does
+            # this column actually hold? Runs after the constraint fetch above
+            # because it needs the primary key to recognise surrogate ids.
+            pk_for_table = pks.get(table_name)
+            JdbcConnector._safe_value_stats(
+                dialect,
+                conn,
+                schema_name,
+                table_name,
+                cols,
+                pk_for_table.columns if pk_for_table else (),
+            )
+
             # Table's own description goes on business_metadata only —
             # ``database_description`` is reserved for the schema/database-
             # level description (above) used as LLM evidence.
@@ -434,7 +448,9 @@ class JdbcConnector:
 
     # Column data-types eligible for distinct-value sampling: string/categorical
     # only. Numeric, temporal, and binary types are excluded (their values are
-    # not useful enum hints and are more likely PII/high-cardinality).
+    # not useful enum hints and are more likely PII/high-cardinality). Numeric
+    # and temporal columns are profiled instead by ``_safe_value_stats`` below,
+    # which reports their range rather than enumerating their values.
     _SAMPLEABLE_TYPE_PREFIXES = ("char", "varchar", "text", "enum", "nvarchar", "nchar", "string", "citext")
 
     @staticmethod
@@ -475,6 +491,96 @@ class JdbcConnector:
         for col in cols:
             if col.name in sampled:
                 col.distinct_values = sampled[col.name]
+
+    # Column data-types eligible for value statistics, matched case-insensitively
+    # with str.startswith against the catalog data_type (so "integer",
+    # "numeric(10,2)" and "timestamp without time zone" all match). These are
+    # the numeric/temporal counterpart to _SAMPLEABLE_TYPE_PREFIXES above: a
+    # column is profiled by exactly one of the two paths, or neither.
+    _NUMERIC_TYPE_PREFIXES = (
+        "int",
+        "smallint",
+        "bigint",
+        "tinyint",
+        "mediumint",
+        "serial",
+        "bigserial",
+        "smallserial",
+        "decimal",
+        "numeric",
+        "number",
+        "float",
+        "double",
+        "real",
+        "money",
+        "smallmoney",
+    )
+    _TEMPORAL_TYPE_PREFIXES = ("date", "datetime", "smalldatetime", "timestamp", "time")
+    # Matched by a prefix above but NOT a statistic worth reporting:
+    # PostgreSQL's ``interval`` starts with "int" while being a duration, so its
+    # MIN/MAX is not the numeric range the predicate name would promise.
+    _STATS_TYPE_EXCLUSIONS = ("interval",)
+
+    @staticmethod
+    def _safe_value_stats(
+        dialect: Dialect,
+        conn: Any,
+        schema_name: str,
+        table_name: str,
+        cols: list[Column],
+        pk_columns: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        """Compute value statistics for numeric / date-time columns, in place.
+
+        Assigns ``col.statistics``: min/max/average/median for numeric columns,
+        earliest/latest for date-time ones. Best-effort with the same contract
+        as ``_safe_distinct_values`` — any failure leaves ``statistics`` None
+        and never aborts discovery.
+
+        A single-column numeric primary key is skipped: its min/max/average
+        describe a sequence generator, not the business data, and would be
+        actively misleading in a prompt that reads them as a value range. This
+        is the numeric analogue of the enum sampler's repetition gate, which
+        exists to drop the same surrogate-id columns. Composite-key members and
+        date/time keys are NOT skipped — a partition date's range is exactly
+        the fact a caller wants.
+        """
+        surrogate_pk = set(pk_columns) if len(pk_columns) == 1 else set()
+        numeric: list[str] = []
+        temporal: list[str] = []
+        for col in cols:
+            data_type = col.data_type.lower()
+            if any(data_type.startswith(p) for p in JdbcConnector._STATS_TYPE_EXCLUSIONS):
+                continue
+            if any(data_type.startswith(p) for p in JdbcConnector._NUMERIC_TYPE_PREFIXES):
+                if col.name not in surrogate_pk:
+                    numeric.append(col.name)
+            elif any(data_type.startswith(p) for p in JdbcConnector._TEMPORAL_TYPE_PREFIXES):
+                temporal.append(col.name)
+        if not numeric and not temporal:
+            return
+        try:
+            stats = dialect.fetch_value_stats(conn, schema_name, table_name, numeric, temporal)
+        except Exception:
+            logger.warning(
+                "value_stats_discovery_failed",
+                extra={"schema": schema_name, "table": table_name},
+                exc_info=True,
+            )
+            return
+        for col in cols:
+            raw = stats.get(col.name)
+            if not raw:
+                continue
+            # Read field by field rather than **raw: a dialect that returns an
+            # unexpected key should lose that key, not the whole column's stats.
+            col.statistics = ColumnStatistics(
+                kind=raw.get("kind", ""),
+                minimum=raw.get("minimum", ""),
+                maximum=raw.get("maximum", ""),
+                average=raw.get("average", ""),
+                median=raw.get("median", ""),
+            )
 
     @staticmethod
     def _safe_constraints(

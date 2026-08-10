@@ -68,6 +68,90 @@ def _xsd_for(data_type: str, column_name: str = "") -> URIRef:
     return _SQL_TO_XSD.get(base, XSD.string)
 
 
+# Lexical forms of a sampled statistic, most specific first. The statistic's
+# datatype is read off the VALUE rather than off the column's ``rdfs:range``
+# on purpose: ``_SQL_TO_XSD`` matches the whole base type, so a PostgreSQL
+# ``integer`` / ``numeric`` / ``timestamp without time zone`` column falls
+# through it to ``xsd:string``, and typing "0.99" as a string would be worse
+# than useless to a consumer trying to compare it. The value's own shape is
+# always available and always right.
+_STAT_INTEGER = re.compile(r"^[+-]?\d+$")
+_STAT_DECIMAL = re.compile(r"^[+-]?(\d+\.\d*|\.\d+)$")
+_STAT_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STAT_DATETIME = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](.+)$")
+
+
+def _normalize_temporal(value: str) -> str:
+    """Put a date-time into the ``xsd:dateTime`` lexical form (``T`` separator).
+
+    Athena hands back its own rendering of a timestamp, which separates date
+    from time with a SPACE. That is a perfectly good SQL rendering and a
+    malformed ``xsd:dateTime`` — a literal typed with it parses to nothing.
+    The JDBC path already emits ``isoformat``; this is what makes the two
+    connectors agree.
+    """
+    match = _STAT_DATETIME.match(value)
+    return f"{match.group(1)}T{match.group(2)}" if match else value
+
+
+def _stat_datatype(value: str, *, temporal: bool, derived: bool) -> URIRef:
+    """Pick the XSD datatype for a sampled statistic from its lexical form.
+
+    ``derived`` marks an average or median, which is never typed as an integer
+    even when it renders without a fractional part: the mean of an integer
+    column is a rational number that happened to land on a whole one, and
+    ``xsd:integer`` would license a reasoner to conclude otherwise.
+    """
+    if temporal:
+        if _STAT_DATETIME.match(value):
+            return XSD.dateTime
+        if _STAT_DATE.match(value):
+            return XSD.date
+        return XSD.time
+    if _STAT_INTEGER.match(value):
+        return XSD.decimal if derived else XSD.integer
+    if _STAT_DECIMAL.match(value):
+        return XSD.decimal
+    # Exponent form — what "%g" produces for very large or very small averages.
+    # Valid xsd:double, NOT valid xsd:decimal.
+    return XSD.double
+
+
+def _add_value_stats(g: Graph, prop_uri: URIRef, stats) -> None:
+    """Annotate a datatype property with its column's sampled value statistics.
+
+    Numeric columns get ``coa:minValue`` / ``maxValue`` / ``avgValue`` /
+    ``medianValue``; date-time columns get ``coa:earliestValue`` /
+    ``latestValue``. Separate predicates rather than one shared min/max pair
+    because the two answer different questions — a numeric range bounds a
+    filter, a temporal range states the window the table actually covers — and
+    because reading the ontology should not require chasing ``rdfs:range`` to
+    learn which of the two a value is.
+
+    Absent statistics, and absent fields within them (no median on engines
+    without a percentile aggregate), simply emit nothing.
+    """
+    if stats is None:
+        return
+    kind = getattr(stats, "kind", "")
+    if kind not in ("numeric", "temporal"):
+        return
+    temporal = kind == "temporal"
+    emit: list[tuple[str, URIRef, bool]] = [
+        (getattr(stats, "minimum", ""), SCL.earliestValue if temporal else SCL.minValue, False),
+        (getattr(stats, "maximum", ""), SCL.latestValue if temporal else SCL.maxValue, False),
+    ]
+    if not temporal:
+        emit.append((getattr(stats, "average", ""), SCL.avgValue, True))
+        emit.append((getattr(stats, "median", ""), SCL.medianValue, True))
+    for raw, predicate, derived in emit:
+        if not raw:
+            continue
+        value = _normalize_temporal(raw) if temporal else raw
+        datatype = _stat_datatype(value, temporal=temporal, derived=derived)
+        g.add((prop_uri, predicate, Literal(value, datatype=datatype)))
+
+
 class TableToOntologyStrategy(InductionStrategy):
     """Original strategy: embed table/column names, match via cosine similarity."""
 
@@ -374,6 +458,11 @@ class TableToOntologyStrategy(InductionStrategy):
                 # LLM with correct enum literals for WHERE clauses.
                 for val in getattr(col, "distinctValues", []) or []:
                     g.add((prop_uri, SCL.distinctValues, Literal(val)))
+                # Sampled value statistics (numeric / date-time columns) →
+                # coa:minValue / maxValue / avgValue / medianValue, or
+                # coa:earliestValue / latestValue. The range counterpart to the
+                # enum literals above, for the columns that have no enum.
+                _add_value_stats(g, prop_uri, getattr(col, "statistics", None))
 
                 # Column-level alignment: if this column matched a foundational property
                 cm = match_map.get((table.name, col.name))

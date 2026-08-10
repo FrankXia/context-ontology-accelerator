@@ -354,6 +354,9 @@ def _catalog_to_tables(catalog: dict) -> list[dict]:
                         # Sampled distinct values (low-cardinality categorical cols)
                         # flow into the induced ontology for serve NL→SQL enum hints.
                         "distinctValues": col.get("distinctValues", []),
+                        # Value statistics (numeric / date-time cols) flow the same
+                        # way, becoming coa:minValue and friends on the property.
+                        "statistics": col.get("statistics"),
                         "constraint": "PRIMARY_KEY"
                         if col["name"] in ((tbl.get("primaryKey") or {}).get("columns") or [])
                         else None,

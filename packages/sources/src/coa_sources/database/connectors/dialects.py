@@ -71,6 +71,40 @@ def values_look_categorical(values: list[str]) -> bool:
     return avg_len <= _MAX_ENUM_AVG_VALUE_LEN and avg_words <= _MAX_ENUM_AVG_WORDS
 
 
+# Significant digits kept for DERIVED statistics (average, median). Postgres
+# returns AVG over an integer column as a ~30-digit NUMERIC; no consumer can use
+# that tail, and it costs prompt tokens. Observed values (min/max) are NEVER
+# rounded — those are real data a caller may paste straight into a filter.
+_DERIVED_STAT_SIG_DIGITS = 6
+
+
+def _observed_literal(value: Any) -> str:
+    """Render an observed aggregate (MIN/MAX) as a lossless string.
+
+    ``isoformat`` is preferred where the driver returns a date/time object:
+    ``str(datetime)`` renders a space between date and time, which is not a
+    valid ``xsd:dateTime`` lexical form, while ``isoformat`` is. Everything
+    else — including ``Decimal``, whose ``str`` is exact — falls through to
+    ``str``, so no precision is lost on the way to the string form.
+    """
+    iso = getattr(value, "isoformat", None)
+    if callable(iso):
+        return str(iso())
+    return str(value)
+
+
+def derived_stat_literal(value: Any) -> str:
+    """Render a derived aggregate (AVG/median), rounded to significant digits.
+
+    ``%g`` also normalizes the engine-to-engine spread in how an average comes
+    back (``Decimal`` from Postgres, ``float`` from MySQL) to one lexical form.
+    """
+    try:
+        return f"{float(value):.{_DERIVED_STAT_SIG_DIGITS}g}"
+    except (TypeError, ValueError):
+        return _observed_literal(value)
+
+
 # (table, column, data_type, nullable)
 ColumnRow = tuple[str, str, str, bool]
 # pk: {table: [cols]}; fk: {table: [(col, ref_table, ref_col)]}
@@ -208,6 +242,26 @@ class Dialect:
         sampling failure never aborts discovery.
 
         Default returns empty; engines that support sampling override this.
+        """
+        return {}
+
+    def fetch_value_stats(
+        self,
+        conn: Any,
+        schema: str,
+        table: str,
+        numeric_columns: list[str],
+        temporal_columns: list[str],
+    ) -> dict[str, dict[str, str]]:
+        """Compute value statistics for numeric and date/time columns.
+
+        Returns ``{col_name: {"kind": ..., "minimum": ..., ...}}`` — the field
+        names of ``coa_common.domain_models.ColumnStatistics``, as a plain dict
+        so this layer stays free of the domain models (the connector maps them,
+        exactly as it does for the raw tuples ``fetch_constraints`` returns).
+        Columns that are empty, all-NULL, or that error are omitted.
+
+        Default returns empty; engines that support aggregation override this.
         """
         return {}
 
@@ -369,6 +423,80 @@ class InformationSchemaDialect(Dialect):
         """
         return f"SELECT DISTINCT {q_col} FROM {q_schema}.{q_table} {where} LIMIT {limit}"
 
+    def fetch_value_stats(
+        self,
+        conn: Any,
+        schema: str,
+        table: str,
+        numeric_columns: list[str],
+        temporal_columns: list[str],
+    ) -> dict[str, dict[str, str]]:
+        """Aggregate min/max (+ average/median for numerics) per column.
+
+        One query per column, computing every statistic for that column in a
+        single pass. Per-column rather than one batched query across the whole
+        table on purpose: it keeps the failure of a single odd column (an
+        unaggregatable domain type, a column-level grant) from costing the
+        table its statistics, and it matches the cost profile
+        ``fetch_distinct_values`` already establishes for string columns. The
+        caller narrows the column list first (see
+        ``JdbcConnector._safe_value_stats``), so this is not run over columns
+        that cannot produce a useful answer.
+
+        Identifiers are quoted defensively, as in ``fetch_distinct_values`` —
+        they come from ``information_schema``, not from user input.
+        """
+        result: dict[str, dict[str, str]] = {}
+        q = self.identifier_quote
+        q_schema = f"{q}{schema.replace(q, q + q)}{q}"
+        q_table = f"{q}{table.replace(q, q + q)}{q}"
+        candidates = [(c, "numeric") for c in numeric_columns] + [(c, "temporal") for c in temporal_columns]
+        for col, kind in candidates:
+            try:
+                q_col = f"{q}{col.replace(q, q + q)}{q}"
+                # NULLs are excluded so the aggregates describe the values the
+                # column actually holds. A column that is entirely NULL yields
+                # a NULL MIN and is dropped below rather than reported as a
+                # range — "no data" is not a statistic.
+                where = f"WHERE {q_col} IS NOT NULL"
+                keys = ["minimum", "maximum"]
+                exprs = [f"MIN({q_col})", f"MAX({q_col})"]
+                if kind == "numeric":
+                    keys.append("average")
+                    exprs.append(f"AVG({q_col})")
+                    median_expr = self._median_expr(q_col)
+                    if median_expr:
+                        keys.append("median")
+                        exprs.append(median_expr)
+                rows = _run(conn, f"SELECT {', '.join(exprs)} FROM {q_schema}.{q_table} {where}")
+                if not rows or rows[0][0] is None:
+                    continue
+                stats = {"kind": kind}
+                for key, value in zip(keys, rows[0], strict=False):
+                    if value is None:
+                        continue
+                    derived = key in ("average", "median")
+                    stats[key] = derived_stat_literal(value) if derived else _observed_literal(value)
+                result[col] = stats
+            except Exception:
+                # Best-effort, per column — same contract as the enum sampler.
+                logger.debug("value_stats failed for column %r in %s.%s", col, schema, table, exc_info=True)
+                continue
+        return result
+
+    def _median_expr(self, q_col: str) -> str | None:
+        """SQL expression for the median of ``q_col``, or None where unsupported.
+
+        The default is the SQL:2003 ordered-set aggregate, which Postgres,
+        Redshift and Snowflake accept directly inside an aggregate SELECT.
+        Engines whose percentile function is window-only (SQL Server) or absent
+        (MySQL) override this to return None — those columns still get
+        min/max/average, and only the median comes back empty. Returning None
+        is what keeps that degradation per-statistic instead of failing the
+        whole column's query.
+        """
+        return f"PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {q_col})"
+
 
 class PostgresDialect(InformationSchemaDialect):
     """PostgreSQL dialect (via pg8000).
@@ -527,6 +655,15 @@ class MySqlDialect(InformationSchemaDialect):
     # under the default sql_mode. Enum-value sampling would otherwise fail.
     identifier_quote = "`"
 
+    def _median_expr(self, q_col: str) -> str | None:
+        # MySQL 8 has neither PERCENTILE_CONT nor MEDIAN. The usual workaround
+        # is a self-join or a windowed row-number over the full column, which is
+        # a second sort of the whole table for one number — not worth it during
+        # discovery. MySQL columns get min/max/average and an empty median.
+        # (MariaDB 10.3+ does have PERCENTILE_CONT, but this dialect serves
+        # both and cannot tell them apart without a version probe.)
+        return None
+
     def connect(self, *, host, port, database, user, password, options=None):
         """Open a TLS-enabled MySQL/MariaDB connection via pymysql."""
         import ssl  # noqa: PLC0415
@@ -614,6 +751,14 @@ class SqlServerDialect(InformationSchemaDialect):
     def _limited_distinct_sql(self, q_col: str, q_schema: str, q_table: str, where: str, limit: int) -> str:
         # SQL Server has no LIMIT clause — row-limiting uses SELECT TOP N.
         return f"SELECT DISTINCT TOP {limit} {q_col} FROM {q_schema}.{q_table} {where}"
+
+    def _median_expr(self, q_col: str) -> str | None:
+        # T-SQL's PERCENTILE_CONT is a window function only: it requires an
+        # OVER() clause and returns one row per input row, so it cannot sit in
+        # the same aggregate SELECT as MIN/MAX/AVG. Getting it would need a
+        # separate `SELECT DISTINCT PERCENTILE_CONT(...) OVER ()` scan per
+        # column; SQL Server columns get min/max/average instead.
+        return None
 
     def fetch_descriptions(self, conn: Any, schema: str, tables: list[str]) -> Descriptions:
         """SQL Server descriptions live in sys.extended_properties (MS_Description).

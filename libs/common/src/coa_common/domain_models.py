@@ -97,6 +97,35 @@ class ForeignKey:
 
 
 @dataclass
+class ColumnStatistics:
+    """Sampled value-distribution statistics for a numeric or date/time column.
+
+    Two shapes share one container, discriminated by ``kind``:
+
+    - ``"numeric"`` — ``minimum``/``maximum``/``average``/``median``. ``median``
+      is empty on engines whose SQL has no aggregate percentile function
+      (see ``Dialect._median_expr``); the other three are still populated.
+    - ``"temporal"`` — ``minimum``/``maximum`` are the earliest and latest
+      values in a date/time column. ``average``/``median`` stay empty: a mean
+      timestamp is not portable SQL and is not what anyone asks of a date
+      column, where the useful fact is the window the table covers.
+
+    Every field is a STRING, deliberately. A column's true type may be an
+    arbitrary-precision ``DECIMAL``, a 64-bit integer, or a timestamp with time
+    zone — ``float`` would silently round the first two and cannot hold the
+    third. The values are rendered verbatim into RDF literals at induction, so
+    the string is the lossless form for the whole trip. An empty string means
+    "not computed", never "zero".
+    """
+
+    kind: str = ""  # "numeric" | "temporal"
+    minimum: str = ""
+    maximum: str = ""
+    average: str = ""
+    median: str = ""
+
+
+@dataclass
 class Column:
     """A column within a discovered table.
 
@@ -118,6 +147,14 @@ class Column:
     best-effort). Empty when the column is high-cardinality, non-string, or
     sampling was skipped/unavailable. Used by the serve NL→SQL layer to hint
     the LLM with correct enum literals for WHERE clauses."""
+    statistics: ColumnStatistics | None = None
+    """Sampled min/max/average/median for a numeric column, or earliest/latest
+    for a date/time column (best-effort). ``None`` when the column is neither,
+    when the table holds no non-NULL values for it, or when sampling was
+    skipped/unavailable. The numeric/temporal counterpart to
+    ``distinct_values``: between them, a column that carries either tells the
+    serve NL→SQL layer what its values actually look like instead of only what
+    type they are."""
 
 
 # ── Technical Metadata ────────────────────────────────────────────────

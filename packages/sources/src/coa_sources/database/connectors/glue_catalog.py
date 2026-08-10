@@ -24,6 +24,7 @@ import boto3
 from coa_common.domain_models import (
     BusinessMetadata,
     Column,
+    ColumnStatistics,
     DiscoveredMetadata,
     EnrichmentSource,
     ReviewStatus,
@@ -225,6 +226,7 @@ class GlueCatalogConnector(MetadataConnector):
         # Athena/LF/permission failure leaves columns unsampled and never aborts
         # discovery. Uses the Athena database name (Glue database) + catalog.
         self._sample_enum_values(tables, database_name, catalog_id, region)
+        self._sample_value_stats(tables, database_name, region)
 
         logger.info(
             "Glue Catalog discovery: %d tables, %d columns from %s",
@@ -269,6 +271,50 @@ class GlueCatalogConnector(MetadataConnector):
             for col in table.columns:
                 if col.name in sampled:
                     col.distinct_values = sampled[col.name]
+
+    @staticmethod
+    def _sample_value_stats(tables: list[Table], database_name: str, region: str) -> None:
+        """Assign ``col.statistics`` for numeric and date/time columns, in place.
+
+        The numeric/temporal counterpart to ``_sample_enum_values`` above, and
+        the Glue-side mirror of ``JdbcConnector._safe_value_stats``. Same
+        non-fatal contract throughout: a disabled sampler or any per-column
+        Athena error simply leaves ``statistics`` None.
+
+        Partition keys are excluded for the reason they are excluded from enum
+        sampling — their values describe the layout of the data on S3, not the
+        data. A single-column numeric primary key would be excluded too, as on
+        the JDBC side, but Glue exposes no primary keys to exclude.
+        """
+        from .athena_sampler import AthenaSampler
+
+        sampler = AthenaSampler(region=region)
+        if not sampler.enabled:
+            logger.info("glue_value_stats_disabled", extra={"database": database_name})
+            return
+
+        table_cols = [
+            (table.name, [(c.name, c.data_type) for c in table.columns if not c.is_partition_key]) for table in tables
+        ]
+        try:
+            stats_by_table = sampler.stat_all(database_name, table_cols)
+        except Exception:
+            logger.warning("glue_value_stats_failed", extra={"database": database_name}, exc_info=True)
+            return
+
+        for table in tables:
+            stats = stats_by_table.get(table.name, {})
+            for col in table.columns:
+                raw = stats.get(col.name)
+                if not raw:
+                    continue
+                col.statistics = ColumnStatistics(
+                    kind=raw.get("kind", ""),
+                    minimum=raw.get("minimum", ""),
+                    maximum=raw.get("maximum", ""),
+                    average=raw.get("average", ""),
+                    median=raw.get("median", ""),
+                )
 
     def _build_table(
         self,

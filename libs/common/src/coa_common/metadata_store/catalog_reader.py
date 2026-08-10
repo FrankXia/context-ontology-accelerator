@@ -157,6 +157,18 @@ def _table_to_induction_format(table: Table) -> dict[str, Any]:
                 # columns — carried through to induction so the emitted
                 # ontology can annotate the property with coa:distinctValues.
                 "distinctValues": col.distinct_values or [],
+                # The numeric / date-time equivalent: min, max, average and
+                # median (earliest and latest for date-time columns), which
+                # induction turns into coa:minValue and friends.
+                "statistics": {
+                    "kind": col.statistics.kind,
+                    "minimum": col.statistics.minimum,
+                    "maximum": col.statistics.maximum,
+                    "average": col.statistics.average,
+                    "median": col.statistics.median,
+                }
+                if col.statistics
+                else None,
                 "businessMetadata": {
                     "description": col.business_metadata.description,
                     "synonyms": col.business_metadata.synonyms,

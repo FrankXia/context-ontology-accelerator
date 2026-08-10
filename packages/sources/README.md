@@ -719,6 +719,13 @@ owns the flow (filtering, `Table` assembly). Supported engines:
 | Snowflake | 443 | `snowflake-connector-python` | **withheld — not enabled** (see below); **requires `warehouse`** (and optional `role`) in config for `INFORMATION_SCHEMA`; account derived from host |
 | Oracle | 1521 | `oracledb` (thin mode) | **withheld — not enabled** (see below); `ALL_*` catalog views + `:n` binds; no Oracle client needed |
 
+Beyond the catalog, discovery profiles each column's *values*: string columns are
+sampled for enum literals, numeric and date/time columns for their range, average
+and median. See [docs/column-value-statistics.md](docs/column-value-statistics.md)
+for the pipeline through to the induced ontology, the per-engine median support
+(MySQL, SQL Server and Oracle each fall short in different ways), and the query
+cost.
+
 **Withheld engines:** Snowflake and Oracle are implemented in full but listed in
 `coa_common.constants.PREVIEW_DATABASE_ENGINES`, which filters them out of the
 enabled `_DIALECTS` registry. `get_dialect` returns `None` for them, so
